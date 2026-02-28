@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Nuevas frecuencias detectadas en archivos de LIGO
+==================================================
+Este script consolida los seis análisis realizados para detectar y caracterizar
+la banda coherente en datos LIGO O4a. Incluye:
+1. Barrido de α (comparación de derivas)
+2. Barrido fino con relaciones π
+3. Análisis de persistencia en múltiples ventanas
+4. Análisis detallado de ventanas bajas
+5. (Opcional) Análisis de la ventana 350
+
+Autores: Miguel Ángel Percudani, Jorge Iván Díaz
+DOIs: 10.5281/zenodo.18446712 (Resonant Hunter)
+      10.5281/zenodo.17729221 (UAT)
+      10.5281/zenodo.18210808 (UPC)
+"""
+
+import numpy as np
+import h5py
+import matplotlib.pyplot as plt
+import json
+import os
+import sys
+from datetime import datetime
+from scipy import signal
+from collections import Counter
+
+# =============================================================================
+# Parámetros globales
+# =============================================================================
+FS = 16384                     # Frecuencia de muestreo (Hz)
+BANDWIDTH = 0.5                 # Ancho de banda del filtro (Hz)
+EPSILON = 1e-60                 # Constante de estabilidad
+N_WINDOWS = 369                 # Número total de ventanas
+UMBRAL = 0.99                   # Umbral para detección
+
+# =============================================================================
+# Funciones comunes
+# =============================================================================
+def cargar_datos(ruta_h1, ruta_l1):
+    """Carga y trunca los datos a un múltiplo de N_WINDOWS."""
+    try:
+        with h5py.File(ruta_h1, 'r') as f:
+            h1 = f['strain/Strain'][:]
+            gps_start = float(f['meta/GPSstart'][()])
+        with h5py.File(ruta_l1, 'r') as f:
+            l1 = f['strain/Strain'][:]
+
+        n = min(len(h1), len(l1))
+        n_usable = (n // N_WINDOWS) * N_WINDOWS
+        h1 = h1[:n_usable]
+        l1 = l1[:n_usable]
+        samples_per_window = n_usable // N_WINDOWS
+        return h1, l1, gps_start, samples_per_window
+    except Exception as e:
+        print(f"❌ Error: {e}")
+        return None, None, None, None
+
+def correlacion_rotacional(ventana_h1, ventana_l1, fs, freq_target):
+    """Coherencia máxima sobre 8 rotaciones de fase."""
+    fft_h1 = np.fft.rfft(ventana_h1)
+    fft_l1 = np.fft.rfft(ventana_l1)
+    freqs = np.fft.rfftfreq(len(ventana_h1), 1/fs)
+    idx = np.argmin(np.abs(freqs - freq_target))
+
+    v_h1 = fft_h1[idx]
+    v_l1 = fft_l1[idx]
+    max_coh = 0.0
+    for k in range(8):
+        angulo = k * np.pi / 4
+        v_l1_rot = v_l1 * np.exp(1j * angulo)
+        mag_h1 = np.abs(v_h1)
+        mag_l1 = np.abs(v_l1_rot)
+        if mag_h1 > EPSILON and mag_l1 > EPSILON:
+            coh = np.abs(np.vdot(v_h1, v_l1_rot)) / (mag_h1 * mag_l1)
+            if coh > max_coh:
+                max_coh = coh
+    return max_coh
+
+# =============================================================================
+# 1. Barrido de α (comparación de derivas)
+# =============================================================================
+def barrido_alpha(h1, l1, spw, gps_start):
+    """Ejecuta el análisis para diferentes α."""
+    from scipy import signal
+    alpha_input = input("\nIngrese el valor de α (Hz/día) [default=0.046]: ").strip()
+    if alpha_input == "":
+        alpha = 0.046
+    else:
+        alpha = float(alpha_input)
+    dias_desde_anclaje = 926  # fijo para estos datos
+    f_base = 187.37
+    freq_target = f_base + alpha * dias_desde_anclaje
+    print(f"\n🔍 Usando α = {alpha:.4f} Hz/día → Frecuencia objetivo = {freq_target:.2f} Hz")
+
+    # Filtro pasa banda
+    low = freq_target - BANDWIDTH/2
+    high = freq_target + BANDWIDTH/2
+    sos = signal.butter(4, [low, high], btype='band', fs=FS, output='sos')
+
+    coherencias = []
+    for i in range(N_WINDOWS):
+        win_h1 = h1[i*spw : (i+1)*spw]
+        win_l1 = l1[i*spw : (i+1)*spw]
+        w_h1_f = signal.sosfiltfilt(sos, win_h1)
+        w_l1_f = signal.sosfiltfilt(sos, win_l1)
+        coh = correlacion_rotacional(w_h1_f, w_l1_f, FS, freq_target)
+        coherencias.append(coh)
+        if (i+1) % 50 == 0:
+            print(f"   ventana {i+1}/{N_WINDOWS} – coherencia = {coh:.6f}")
+
+    coh_array = np.array(coherencias)
+    stats = {
+        'media': float(np.mean(coh_array)),
+        'mediana': float(np.median(coh_array)),
+        'desviacion': float(np.std(coh_array)),
+        'min': float(np.min(coh_array)),
+        'max': float(np.max(coh_array))
+    }
+    print("\n📊 Estadísticas:")
+    for k, v in stats.items():
+        print(f"   {k}: {v:.6f}")
+
+    # Gráfica
+    plt.figure(figsize=(10,5))
+    plt.plot(coherencias, 'b-', linewidth=0.7)
+    plt.axhline(y=stats['mediana'], color='r', linestyle='--', label=f'mediana={stats["mediana"]:.3f}')
+    plt.xlabel('Ventana')
+    plt.ylabel('Coherencia rotacional')
+    plt.title(f'α = {alpha:.4f} Hz/día – f_target = {freq_target:.2f} Hz')
+    plt.ylim(-0.05, 1.05)
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    plt.savefig(f'barrido_alpha_{alpha:.4f}_{timestamp}.png', dpi=150)
+    plt.show()
+    return coherencias, stats
+
+# =============================================================================
+# 2. Barrido fino con relaciones π
+# =============================================================================
+def barrido_fino_pi(h1, l1, spw, idx_ventana=0, f_min=190.0, f_max=250.0, paso=0.1):
+    """Barrido fino en frecuencia y búsqueda de relaciones con π."""
+    ventana_h1 = h1[idx_ventana*spw : (idx_ventana+1)*spw]
+    ventana_l1 = l1[idx_ventana*spw : (idx_ventana+1)*spw]
+    frecuencias = np.arange(f_min, f_max + paso/2, paso)
+    n_frec = len(frecuencias)
+    print(f"\nBarriendo {n_frec} frecuencias de {f_min} a {f_max} Hz con paso {paso} Hz...")
+
+    coherencias = []
+    for i, ft in enumerate(frecuencias):
+        low = ft - BANDWIDTH/2
+        high = ft + BANDWIDTH/2
+        if low <= 0:
+            coherencias.append(0)
+            continue
+        sos = signal.butter(4, [low, high], btype='band', fs=FS, output='sos')
+        w_h1_f = signal.sosfiltfilt(sos, ventana_h1)
+        w_l1_f = signal.sosfiltfilt(sos, ventana_l1)
+        coh = correlacion_rotacional(w_h1_f, w_l1_f, FS, ft)
+        coherencias.append(coh)
+        if (i+1) % 50 == 0:
+            print(f"   Procesados {i+1}/{n_frec} – último coh = {coh:.6f}")
+
+    detectadas = [f for f, c in zip(frecuencias, coherencias) if c > UMBRAL]
+    print(f"\n✅ Barrido completado.")
+    print(f"Frecuencias con coh > {UMBRAL}: {len(detectadas)}")
+    if detectadas:
+        print(f"   Rango: {min(detectadas):.2f} – {max(detectadas):.2f} Hz")
+        print(f"   Ancho: {max(detectadas)-min(detectadas):.2f} Hz")
+    else:
+        print("   Ninguna frecuencia superó el umbral.")
+
+    # Relaciones con π
+    pi = np.pi
+    pi2 = pi**2
+    pi4 = pi**4
+    print("\n🔍 Relaciones con π dentro de la banda:")
+    for const, nombre in [(pi, "π"), (pi2, "π²"), (pi4, "π⁴")]:
+        k_min = int(np.floor(f_min / const))
+        k_max = int(np.ceil(f_max / const))
+        for k in range(k_min, k_max+1):
+            f_test = k * const
+            if f_min <= f_test <= f_max:
+                print(f"   {f_test:.2f} Hz = {k} × {nombre}")
+
+    # Gráfica
+    plt.figure(figsize=(12,6))
+    plt.plot(frecuencias, coherencias, 'b-', linewidth=1)
+    plt.axhline(y=UMBRAL, color='r', linestyle='--', label=f'Umbral {UMBRAL}')
+    if detectadas:
+        plt.axvspan(min(detectadas), max(detectadas), alpha=0.2, color='green', label='Banda detectada')
+    # Marcar múltiplos de π
+    for k in range(60, 80):
+        f_test = k * pi
+        if f_min <= f_test <= f_max:
+            plt.axvline(f_test, color='purple', linestyle='-.', alpha=0.5, label=f'{k}π' if k==60 else '')
+    plt.xlabel('Frecuencia (Hz)')
+    plt.ylabel('Coherencia rotacional')
+    plt.title(f'Ventana {idx_ventana} – Coherencia vs frecuencia')
+    plt.grid(True, alpha=0.3)
+    plt.xlim(f_min, f_max)
+    plt.ylim(-0.05, 1.05)
+    handles, labels = plt.gca().get_legend_handles_labels()
+    by_label = dict(zip(labels, handles))
+    plt.legend(by_label.values(), by_label.keys(), loc='upper left', fontsize=8)
+    plt.tight_layout()
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    plt.savefig(f'barrido_fino_pi_ventana{idx_ventana}_{timestamp}.png', dpi=150)
+    plt.show()
+    return frecuencias.tolist(), coherencias, detectadas
+
+# =============================================================================
+# 3. Análisis de persistencia en múltiples ventanas
+# =============================================================================
+def persistencia_multiple(h1, l1, spw, frecuencias_interes):
+    """Calcula coherencia para todas las ventanas y frecuencias de interés."""
+    n_ventanas = N_WINDOWS
+    n_frec = len(frecuencias_interes)
+    coherencias = np.zeros((n_ventanas, n_frec))
+
+    for i_win in range(n_ventanas):
+        win_h1 = h1[i_win*spw : (i_win+1)*spw]
+        win_l1 = l1[i_win*spw : (i_win+1)*spw]
+        for j_f, ft in enumerate(frecuencias_interes):
+            low = ft - BANDWIDTH/2
+            high = ft + BANDWIDTH/2
+            if low <= 0:
+                coherencias[i_win, j_f] = 0
+                continue
+            sos = signal.butter(4, [low, high], btype='band', fs=FS, output='sos')
+            w_h1_f = signal.sosfiltfilt(sos, win_h1)
+            w_l1_f = signal.sosfiltfilt(sos, win_l1)
+            coh = correlacion_rotacional(w_h1_f, w_l1_f, FS, ft)
+            coherencias[i_win, j_f] = coh
+        if (i_win+1) % 50 == 0:
+            print(f"   Ventanas procesadas: {i_win+1}/{n_ventanas}")
+
+    print("\n✅ Análisis completado.")
+    print("\n📊 Estadísticas por frecuencia:")
+    for j_f, ft in enumerate(frecuencias_interes):
+        coh_win = coherencias[:, j_f]
+        media = np.mean(coh_win)
+        mediana = np.median(coh_win)
+        desv = np.std(coh_win)
+        print(f" {ft:7.2f} Hz: media={media:.6f}, mediana={mediana:.6f}, desv={desv:.6f}")
+
+    # Verificar coherencia < umbral
+    print("\n🔍 Verificación de coherencia > 0.99:")
+    for j_f, ft in enumerate(frecuencias_interes):
+        n_bajas = np.sum(coherencias[:, j_f] < UMBRAL)
+        print(f" {ft:7.2f} Hz: {n_bajas} ventanas con coherencia < 0.99 (de {n_ventanas})")
+
+    # Gráfica
+    plt.figure(figsize=(14, 8))
+    for j_f, ft in enumerate(frecuencias_interes):
+        plt.plot(range(n_ventanas), coherencias[:, j_f], label=f'{ft:.2f} Hz', alpha=0.7)
+    plt.axhline(y=UMBRAL, color='r', linestyle='--', label=f'Umbral {UMBRAL}')
+    plt.xlabel('Ventana')
+    plt.ylabel('Coherencia rotacional')
+    plt.title('Coherencia en todas las ventanas para las frecuencias de interés')
+    plt.legend(loc='upper right', fontsize=8, ncol=2)
+    plt.grid(True, alpha=0.3)
+    plt.ylim(-0.05, 1.05)
+    plt.tight_layout()
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    plt.savefig(f'persistencia_{timestamp}.png', dpi=150)
+    plt.show()
+    return coherencias
+
+# =============================================================================
+# 4. Análisis de ventanas bajas (cargando JSON existente)
+# =============================================================================
+def analisis_ventanas_bajas(archivo_json):
+    """Carga resultados JSON y analiza ventanas con coherencia < umbral."""
+    with open(archivo_json, 'r') as f:
+        data = json.load(f)
+    frecuencias = data['frecuencias']
+    coherencias = np.array(data['coherencias'])
+    n_ventanas, n_frec = coherencias.shape
+    print(f"\n📊 Datos cargados: {n_ventanas} ventanas, {n_frec} frecuencias.")
+
+    # Identificar ventanas bajas para cada frecuencia
+    indices_bajos_por_frec = []
+    for j in range(n_frec):
+        bajos = np.where(coherencias[:, j] < UMBRAL)[0]
+        indices_bajos_por_frec.append(set(bajos))
+
+    conjunto_referencia = indices_bajos_por_frec[0]
+    todos_iguales = all(c == conjunto_referencia for c in indices_bajos_por_frec)
+    if todos_iguales:
+        print("\n✅ Todas las frecuencias tienen las MISMAS ventanas con coherencia < 0.99.")
+        ventanas_afectadas = sorted(conjunto_referencia)
+        print(f"   Ventanas afectadas: {ventanas_afectadas}")
+        print(f"   Total: {len(ventanas_afectadas)} ventanas.")
+    else:
+        print("\n⚠️ Las frecuencias tienen distintos conjuntos de ventanas bajas.")
+        ventanas_afectadas = None
+
+    # Gráfica para una frecuencia representativa
+    freq_ejemplo = frecuencias[0]
+    coh_ejemplo = coherencias[:, 0]
+    plt.figure(figsize=(14,6))
+    plt.plot(range(n_ventanas), coh_ejemplo, 'b-', linewidth=0.7, label=f'Coherencia en {freq_ejemplo:.2f} Hz')
+    for i in conjunto_referencia:
+        plt.axvline(x=i, color='red', linestyle=':', alpha=0.5)
+    plt.axhline(y=UMBRAL, color='green', linestyle='--', label=f'Umbral {UMBRAL}')
+    plt.xlabel('Ventana')
+    plt.ylabel('Coherencia rotacional')
+    plt.title(f'Coherencia vs ventana – Frecuencia {freq_ejemplo:.2f} Hz\nVentanas con coherencia < {UMBRAL} marcadas en rojo')
+    plt.ylim(-0.05, 1.05)
+    plt.grid(True, alpha=0.3)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig('ventanas_bajas_destacadas.png', dpi=150)
+    plt.show()
+    print("\n📊 Gráfica guardada como 'ventanas_bajas_destacadas.png'.")
+    return ventanas_afectadas
+
+# =============================================================================
+# 5. Análisis extra de la ventana 350 (opcional, sin interacción)
+# =============================================================================
+def analizar_ventana_350(h1, l1, spw, frecuencias_interes):
+    """Analiza en detalle la ventana 350 para las frecuencias de interés."""
+    win_h1 = h1[350*spw : 351*spw]
+    win_l1 = l1[350*spw : 351*spw]
+    resultados = {}
+    for ft in frecuencias_interes:
+        low = ft - BANDWIDTH/2
+        high = ft + BANDWIDTH/2
+        if low <= 0:
+            continue
+        sos = signal.butter(4, [low, high], btype='band', fs=FS, output='sos')
+        w_h1_f = signal.sosfiltfilt(sos, win_h1)
+        w_l1_f = signal.sosfiltfilt(sos, win_l1)
+        coh = correlacion_rotacional(w_h1_f, w_l1_f, FS, ft)
+        resultados[ft] = coh
+        # También podríamos guardar las componentes complejas si se desea
+    print("\n🔍 Coherencia en ventana 350 para las frecuencias de interés:")
+    for ft, coh in resultados.items():
+        print(f"   {ft:.2f} Hz: coh = {coh:.6f}")
+    return resultados
+
+# =============================================================================
+# Menú principal
+# =============================================================================
+if __name__ == "__main__":
+    print("="*70)
+    print("NUEVAS FRECUENCIAS DETECTADAS EN ARCHIVOS DE LIGO")
+    print("="*70)
+    print("Seleccione el análisis a ejecutar:")
+    print("1. Barrido de α (comparación de derivas)")
+    print("2. Barrido fino con relaciones π (en una ventana)")
+    print("3. Análisis de persistencia en múltiples ventanas")
+    print("4. Análisis de ventanas bajas (desde JSON existente)")
+    print("5. Análisis de la ventana 350 (requiere datos cargados)")
+    print("6. Salir")
+    opcion = input("\nIngrese el número de opción: ").strip()
+
+    if opcion == '1':
+        # Cargar datos
+        ruta_h1 = input("Ruta del archivo H1: ").strip().strip('"')
+        ruta_l1 = input("Ruta del archivo L1: ").strip().strip('"')
+        h1, l1, gps, spw = cargar_datos(ruta_h1, ruta_l1)
+        if h1 is None:
+            sys.exit(1)
+        barrido_alpha(h1, l1, spw, gps)
+
+    elif opcion == '2':
+        ruta_h1 = input("Ruta del archivo H1: ").strip().strip('"')
+        ruta_l1 = input("Ruta del archivo L1: ").strip().strip('"')
+        h1, l1, gps, spw = cargar_datos(ruta_h1, ruta_l1)
+        if h1 is None:
+            sys.exit(1)
+        idx = int(input("Índice de ventana (0-368) [0]: ") or "0")
+        f_min = float(input("Frecuencia mínima (Hz) [190]: ") or "190")
+        f_max = float(input("Frecuencia máxima (Hz) [250]: ") or "250")
+        paso = float(input("Paso (Hz) [0.1]: ") or "0.1")
+        barrido_fino_pi(h1, l1, spw, idx, f_min, f_max, paso)
+
+    elif opcion == '3':
+        # Generar lista de frecuencias de interés (múltiplos de π, π², π⁴ en banda)
+        pi = np.pi
+        pi2 = pi**2
+        pi4 = pi**4
+        mult_pi = [k * pi for k in range(61, 80)]
+        mult_pi2 = [k * pi2 for k in range(20, 26)]
+        mult_pi4 = [2 * pi4]
+        frecuencias_interes = sorted(mult_pi + mult_pi2 + mult_pi4)
+        print("Frecuencias a analizar:")
+        for f in frecuencias_interes:
+            print(f"  {f:.2f} Hz")
+        ruta_h1 = input("Ruta del archivo H1: ").strip().strip('"')
+        ruta_l1 = input("Ruta del archivo L1: ").strip().strip('"')
+        h1, l1, gps, spw = cargar_datos(ruta_h1, ruta_l1)
+        if h1 is None:
+            sys.exit(1)
+        coherencias = persistencia_multiple(h1, l1, spw, frecuencias_interes)
+        # Guardar resultados
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_json = f"persistencia_{timestamp}.json"
+        with open(out_json, 'w') as f:
+            json.dump({
+                'gps': gps,
+                'n_ventanas': N_WINDOWS,
+                'frecuencias': frecuencias_interes,
+                'coherencias': coherencias.tolist()
+            }, f, indent=2)
+        print(f"\n📄 Resultados guardados en '{out_json}'")
+
+    elif opcion == '4':
+        archivo_json = input("Ruta del archivo JSON con resultados (persistencia_*.json): ").strip()
+        if not os.path.exists(archivo_json):
+            print("❌ Archivo no encontrado.")
+            sys.exit(1)
+        analisis_ventanas_bajas(archivo_json)
+
+    elif opcion == '5':
+        # Requiere datos cargados y lista de frecuencias
+        pi = np.pi
+        pi2 = pi**2
+        pi4 = pi**4
+        mult_pi = [k * pi for k in range(61, 80)]
+        mult_pi2 = [k * pi2 for k in range(20, 26)]
+        mult_pi4 = [2 * pi4]
+        frecuencias_interes = sorted(mult_pi + mult_pi2 + mult_pi4)
+        ruta_h1 = input("Ruta del archivo H1: ").strip().strip('"')
+        ruta_l1 = input("Ruta del archivo L1: ").strip().strip('"')
+        h1, l1, gps, spw = cargar_datos(ruta_h1, ruta_l1)
+        if h1 is None:
+            sys.exit(1)
+        analizar_ventana_350(h1, l1, spw, frecuencias_interes)
+
+    elif opcion == '6':
+        print("Saliendo.")
+        sys.exit(0)
+    else:
+        print("Opción no válida.")
